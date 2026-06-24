@@ -1,0 +1,115 @@
+# ================================================================
+# PREDICT ALL MATCHES WITH BAYESIAN MODEL
+# ================================================================
+
+predict_all_matches_bayesian <- function(fixtures_data, data, verbose = TRUE) {
+
+  # Initialize result columns
+  fixtures_data$prob_team1_win <- NA_real_
+  fixtures_data$prob_draw <- NA_real_
+  fixtures_data$prob_team2_win <- NA_real_
+  fixtures_data$most_likely <- NA_character_
+  fixtures_data$confidence <- NA_real_
+
+  # Get total number of valid matches
+  valid_matches <- which(!is.na(fixtures_data$second_team) &
+                           !grepl("Round", fixtures_data$first_team) &
+                           !grepl("Quarterfinal", fixtures_data$first_team) &
+                           !grepl("Semifinal", fixtures_data$first_team) &
+                           !grepl("Final", fixtures_data$first_team) &
+                           !grepl("play-off", fixtures_data$first_team))
+  total <- length(valid_matches)
+
+  cat("\n", rep("=", 60), "\n")
+  cat("PREDICTING ALL GROUP STAGE MATCHES (PURE BAYESIAN)\n")
+  cat("Total matches to predict:", total, "\n")
+  cat(rep("=", 60), "\n\n")
+
+  # Loop through each row
+  for (i in 1:nrow(fixtures_data)) {
+
+    # Skip invalid matches
+    if (is.na(fixtures_data$second_team[i]) ||
+        grepl("Round", fixtures_data$first_team[i]) ||
+        grepl("Quarterfinal", fixtures_data$first_team[i]) ||
+        grepl("Semifinal", fixtures_data$first_team[i]) ||
+        grepl("Final", fixtures_data$first_team[i]) ||
+        grepl("play-off", fixtures_data$first_team[i])) {
+      next
+    }
+
+    team1 <- fixtures_data$first_team[i]
+    team2 <- fixtures_data$second_team[i]
+
+    if (verbose) {
+      cat(sprintf("\n[%d/%d] Predicting: %s vs %s\n",
+                  i, nrow(fixtures_data), team1, team2))
+    }
+
+    tryCatch({
+      # Run Bayesian prediction
+      result <- bayesian_predict_match(team1, team2, data, verbose = FALSE)
+
+      if (is.null(result)) {
+        if (verbose) cat("  SKIPPED: Could not generate prediction\n")
+        next
+      }
+
+      # Extract probabilities
+      prob_team1 <- result$probabilities$Probability[1]
+      prob_draw <- result$probabilities$Probability[2]
+      prob_team2 <- result$probabilities$Probability[3]
+
+      # Store results
+      fixtures_data$prob_team1_win[i] <- round(prob_team1, 1)
+      fixtures_data$prob_draw[i] <- round(prob_draw, 1)
+      fixtures_data$prob_team2_win[i] <- round(prob_team2, 1)
+
+      # Determine most likely outcome
+      probs <- c(prob_team1, prob_draw, prob_team2)
+      max_prob <- max(probs)
+      outcome <- c(paste(team1, "Win"), "Draw", paste(team2, "Win"))[which.max(probs)]
+
+      fixtures_data$most_likely[i] <- outcome
+      fixtures_data$confidence[i] <- round(max_prob, 1)
+
+      if (verbose) {
+        cat(sprintf("  %s: %.1f%% | Draw: %.1f%% | %s: %.1f%%\n",
+                    team1, prob_team1, prob_draw, team2, prob_team2))
+        cat(sprintf("  → Most likely: %s (%.1f%%)\n", outcome, max_prob))
+        cat("  ──────────────────────────────────────────────\n")
+      }
+
+    }, error = function(e) {
+      if (verbose) {
+        cat(sprintf("  ERROR: %s\n", e$message))
+        cat("  ──────────────────────────────────────────────\n")
+      }
+    })
+  }
+
+  cat("\n", rep("=", 60), "\n")
+  cat("PREDICTION COMPLETE!\n")
+  cat(rep("=", 60), "\n\n")
+
+  return(fixtures_data)
+}
+
+# ================================================================
+# MAIN EXECUTION - BAYESIAN MODEL
+# ================================================================
+
+# Load data with standardization
+data <- load_wc_data_standardized()
+
+# Get fixtures
+fixtures <- data$team_fixtures %>%
+  filter(!is.na(second_team))
+
+# Predict all group stage matches using Bayesian model
+predicted <- predict_all_matches_bayesian(fixtures, data, verbose = TRUE)
+
+# View results
+View(predicted)
+
+

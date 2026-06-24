@@ -1,0 +1,479 @@
+###################### Main probability model ###################
+library(dplyr)
+library(tidyr)
+library(stringr)
+## read the datasets
+
+team_data <- read.csv("~/Documents/wc_predictpr/Processed_data/team_processed.csv")
+
+team_wc_history <- read.csv("~/Documents/wc_predictpr/Processed_data/team_wc_history.csv")
+
+team_recent_form <- read.csv("~/Documents/wc_predictpr/Processed_data/team_recent_form.csv")
+
+team_head_head <- read.csv("~/Documents/wc_predictpr/Processed_data/team_head_head.csv")
+
+team_seasonal <- read.csv("~/Documents/wc_predictpr/Processed_data/seasonal.csv")
+
+team_players <- read.csv("~/Documents/wc_predictpr/Processed_data/team_players.csv")
+
+team_fixtures <- read.csv("~/Documents/wc_predictpr/Processed_data/fixtures.csv")
+
+
+team_fixtures <- team_fixtures %>%
+  separate(
+    Match,
+    into = c("first_team", "second_team"),
+    sep = " v/s "
+  )
+
+stadium <- read.csv("~/Documents/wc_predictpr/Processed_data/stadium_info.csv")
+
+country_climate <- read.csv("~/Documents/wc_predictpr/Processed_data/country_climate.csv")
+
+################################################################
+
+
+#### First round prediction ######
+
+first_round <- team_fixtures %>%
+  filter(!is.na(second_team)) %>%
+  mutate(
+    stadium = str_trim(str_extract(Venue, "^[^,]+"))
+  )
+
+# Join stadium information
+matches_final <- first_round %>%
+  left_join(stadium,
+            by = "stadium")
+
+fixture_final  <- matches_final %>%
+  select("Date" ,"first_team","second_team" ,"stadium" ,"city" ,"country" ,"elevation_m","avg_temp_c","avg_humidity_pct"  )
+
+
+
+
+
+### Now climate data ready wuth the stadium  ######
+########### Main calculation probablity #######
+
+team_1 = "Mexico"
+team_2 =  "South Africa"
+
+Mexico <- team_data %>%
+  filter(Country==team_1) %>%
+  select(Country, FIFA.Rank,win_pct,draw_pct,last_match,Avg.Overall,Avg.Age,GK,DEF,MID,FWD,Top.3) %>%
+  inner_join(country_climate,by = c("Country" = "country"))
+
+south_africa <- team_data %>%
+  filter(Country==team_2) %>%
+  select(Country,FIFA.Rank,win_pct,draw_pct,last_match,Avg.Overall,Avg.Age,GK,DEF,MID,FWD,Top.3) %>%
+  inner_join(country_climate,by = c("Country" = "country"))
+
+
+
+
+team_wc_history %>%
+  filter(Squad== team_1)
+
+mexico_features_all <- team_wc_history %>%
+  filter(Squad == team_1) %>%
+  summarise(
+
+    # --------------------------
+    # BASIC AGGREGATIONS
+    # --------------------------
+    total_tournaments = n_distinct(Season),
+
+    total_matches = sum(MP, na.rm = TRUE),
+    total_wins    = sum(W, na.rm = TRUE),
+    total_draws   = sum(D, na.rm = TRUE),
+    total_losses  = sum(L, na.rm = TRUE),
+
+    goals_for      = sum(GF, na.rm = TRUE),
+    goals_against  = sum(GA, na.rm = TRUE),
+    goal_diff      = sum(GD, na.rm = TRUE),
+
+    total_points = sum(Pts, na.rm = TRUE),
+
+    avg_points_per_tournament = mean(Pts, na.rm = TRUE),
+    avg_goals_for = mean(GF, na.rm = TRUE),
+    avg_goals_against = mean(GA, na.rm = TRUE),
+
+    win_rate  = sum(W) / sum(MP),
+    draw_rate = sum(D) / sum(MP),
+    loss_rate = sum(L) / sum(MP),
+
+    # --------------------------
+    # ADVANCED ENGINEERED FEATURES
+    # --------------------------
+
+    consistency_pts = sd(Pts, na.rm = TRUE),
+
+    attack_strength = sum(GF, na.rm = TRUE) / sum(MP, na.rm = TRUE),
+    defense_weakness = sum(GA, na.rm = TRUE) / sum(MP, na.rm = TRUE),
+
+    net_strength = (sum(GF, na.rm = TRUE) - sum(GA, na.rm = TRUE)) / sum(MP, na.rm = TRUE),
+
+    experience = n_distinct(Season),
+
+    knockout_appearances = sum(LgRank %in% c("R16", "QF", "SF", "F"), na.rm = TRUE),
+
+    group_stage_failures = sum(LgRank == "GR", na.rm = TRUE),
+
+    # --------------------------
+    # EXTREME PERFORMANCE SIGNALS
+    # --------------------------
+
+    best_points = max(Pts, na.rm = TRUE),
+    worst_points = min(Pts, na.rm = TRUE),
+
+    best_goal_diff = max(GD, na.rm = TRUE),
+    worst_goal_diff = min(GD, na.rm = TRUE),
+
+    best_finish_score = suppressWarnings(min(as.numeric(factor(LgRank)), na.rm = TRUE))
+  )
+
+
+south_africa_features_all <-  team_wc_history %>%
+  filter(Squad == team_2) %>%
+  summarise(
+
+    # --------------------------
+    # BASIC AGGREGATIONS
+    # --------------------------
+    total_tournaments = n_distinct(Season),
+
+    total_matches = sum(MP, na.rm = TRUE),
+    total_wins    = sum(W, na.rm = TRUE),
+    total_draws   = sum(D, na.rm = TRUE),
+    total_losses  = sum(L, na.rm = TRUE),
+
+    goals_for      = sum(GF, na.rm = TRUE),
+    goals_against  = sum(GA, na.rm = TRUE),
+    goal_diff      = sum(GD, na.rm = TRUE),
+
+    total_points = sum(Pts, na.rm = TRUE),
+
+    avg_points_per_tournament = mean(Pts, na.rm = TRUE),
+    avg_goals_for = mean(GF, na.rm = TRUE),
+    avg_goals_against = mean(GA, na.rm = TRUE),
+
+    win_rate  = sum(W) / sum(MP),
+    draw_rate = sum(D) / sum(MP),
+    loss_rate = sum(L) / sum(MP),
+
+    # --------------------------
+    # ADVANCED ENGINEERED FEATURES
+    # --------------------------
+
+    consistency_pts = sd(Pts, na.rm = TRUE),
+
+    attack_strength = sum(GF, na.rm = TRUE) / sum(MP, na.rm = TRUE),
+    defense_weakness = sum(GA, na.rm = TRUE) / sum(MP, na.rm = TRUE),
+
+    net_strength = (sum(GF, na.rm = TRUE) - sum(GA, na.rm = TRUE)) / sum(MP, na.rm = TRUE),
+
+    experience = n_distinct(Season),
+
+    knockout_appearances = sum(LgRank %in% c("R16", "QF", "SF", "F"), na.rm = TRUE),
+
+    group_stage_failures = sum(LgRank == "GR", na.rm = TRUE),
+
+    # --------------------------
+    # EXTREME PERFORMANCE SIGNALS
+    # --------------------------
+
+    best_points = max(Pts, na.rm = TRUE),
+    worst_points = min(Pts, na.rm = TRUE),
+
+    best_goal_diff = max(GD, na.rm = TRUE),
+    worst_goal_diff = min(GD, na.rm = TRUE),
+
+    best_finish_score = suppressWarnings(min(as.numeric(factor(LgRank)), na.rm = TRUE))
+  )
+
+
+### Advance features
+
+recent_features <- team_recent_form %>%
+  mutate(
+    Opponent_clean = extract_country(Opponent),
+
+    GF = as.numeric(GF),
+    GA = as.numeric(GA),
+
+    win  = as.integer(Result == "W"),
+    draw = as.integer(Result == "D"),
+    loss = as.integer(Result == "L"),
+
+    home = as.integer(Venue == "Home")
+  ) %>%
+  left_join(
+    team_data %>%
+      select(Country, FIFA.Rank, Avg.Overall, win_pct),
+    by = c("Opponent_clean" = "Country")
+  ) %>%
+  rename(
+    opp_rank = FIFA.Rank,
+    opp_strength = Avg.Overall,
+    opp_win_pct = win_pct
+  ) %>%
+  mutate(
+    opponent_qualified = as.integer(!is.na(opp_rank))
+  )
+
+
+
+mexico_recent_summary <- recent_features %>%
+  filter(tolower(league)== tolower(team_1)) %>%
+  summarise(
+
+    # BASIC FORM
+    matches = n(),
+    wins = sum(win, na.rm = TRUE),
+    draws = sum(draw, na.rm = TRUE),
+    losses = sum(loss, na.rm = TRUE),
+
+    win_rate_recent = mean(win, na.rm = TRUE),
+
+    goals_for_recent = sum(GF, na.rm = TRUE),
+    goals_against_recent = sum(GA, na.rm = TRUE),
+    goal_diff_recent = sum(GF - GA, na.rm = TRUE),
+
+    avg_goals_for = mean(GF, na.rm = TRUE),
+    avg_goals_against = mean(GA, na.rm = TRUE),
+
+    # HOME / AWAY EFFECT
+    home_win_rate = ifelse(
+      sum(home == 1) > 0,
+      mean(win[home == 1], na.rm = TRUE),
+      NA_real_
+    ),
+
+    away_win_rate = ifelse(
+      sum(home == 0) > 0,
+      mean(win[home == 0], na.rm = TRUE),
+      NA_real_
+    ),
+
+    # OPPONENT QUALITY
+    avg_opponent_rank = mean(opp_rank, na.rm = TRUE),
+    avg_opponent_strength = mean(opp_strength, na.rm = TRUE),
+    avg_opponent_win_pct = mean(opp_win_pct, na.rm = TRUE),
+
+    tough_matches = sum(opp_rank <= 20, na.rm = TRUE),
+
+    # QUALIFICATION
+    matches_vs_unqualified = sum(opponent_qualified == 0, na.rm = TRUE),
+
+    win_rate_vs_qualified = ifelse(
+      sum(opponent_qualified == 1) > 0,
+      mean(win[opponent_qualified == 1], na.rm = TRUE),
+      NA_real_
+    ),
+
+    # MOMENTUM
+    last_3_win_rate = mean(head(win, 3), na.rm = TRUE),
+
+    # CONSISTENCY
+    goal_consistency = sd(GF, na.rm = TRUE)
+  )
+
+
+
+## South africa recent form
+
+south_africa_recent_summary <- recent_features %>%
+  filter(tolower(league)== "south-africa") %>%
+  summarise(
+
+    # BASIC FORM
+    matches = n(),
+    wins = sum(win, na.rm = TRUE),
+    draws = sum(draw, na.rm = TRUE),
+    losses = sum(loss, na.rm = TRUE),
+
+    win_rate_recent = mean(win, na.rm = TRUE),
+
+    goals_for_recent = sum(GF, na.rm = TRUE),
+    goals_against_recent = sum(GA, na.rm = TRUE),
+    goal_diff_recent = sum(GF - GA, na.rm = TRUE),
+
+    avg_goals_for = mean(GF, na.rm = TRUE),
+    avg_goals_against = mean(GA, na.rm = TRUE),
+
+    # HOME / AWAY EFFECT
+    home_win_rate = ifelse(
+      sum(home == 1) > 0,
+      mean(win[home == 1], na.rm = TRUE),
+      NA_real_
+    ),
+
+    away_win_rate = ifelse(
+      sum(home == 0) > 0,
+      mean(win[home == 0], na.rm = TRUE),
+      NA_real_
+    ),
+
+    # OPPONENT QUALITY
+    avg_opponent_rank = mean(opp_rank, na.rm = TRUE),
+    avg_opponent_strength = mean(opp_strength, na.rm = TRUE),
+    avg_opponent_win_pct = mean(opp_win_pct, na.rm = TRUE),
+
+    tough_matches = sum(opp_rank <= 20, na.rm = TRUE),
+
+    # QUALIFICATION
+    matches_vs_unqualified = sum(opponent_qualified == 0, na.rm = TRUE),
+
+    win_rate_vs_qualified = ifelse(
+      sum(opponent_qualified == 1) > 0,
+      mean(win[opponent_qualified == 1], na.rm = TRUE),
+      NA_real_
+    ),
+
+    # MOMENTUM
+    last_3_win_rate = mean(head(win, 3), na.rm = TRUE),
+
+    # CONSISTENCY
+    goal_consistency = sd(GF, na.rm = TRUE)
+  )
+
+
+### head to head comparison 
+
+
+team_head_head_data <-  team_head_head %>% 
+  filter(tolower(league)== tolower(team_1) & tolower(opponent)== tolower(team_2))
+  
+
+### team seasonal ####
+
+library(dplyr)
+
+create_seasonal_features <- function(data, team_name){
+  
+  data %>%
+    filter(tolower(Squad) == tolower(team_name)) %>%
+    mutate(
+      
+      Season = as.numeric(as.character(Season)),
+      
+      matches = W + D + L,
+      
+      win_rate = ifelse(matches > 0, W / matches, NA),
+      
+      points_rate = ifelse(
+        matches > 0,
+        (3*W + D)/(3*matches),
+        NA
+      ),
+      
+      wc_score = case_when(
+        World.Cup == "Group stage" ~ 1,
+        World.Cup == "First round" ~ 1,
+        World.Cup == "Round of 16" ~ 2,
+        World.Cup == "Quarter-finals" ~ 3,
+        World.Cup == "Semi-finals" ~ 4,
+        World.Cup == "Runner-up" ~ 5,
+        World.Cup == "Champions" ~ 6,
+        TRUE ~ NA_real_
+      )
+    ) %>%
+    arrange(desc(Season)) %>%
+    {
+      df <- .
+      
+      # Exponential weights
+      weights <- exp(seq(0, -2, length.out = nrow(df)))
+      
+      tibble(
+        
+        # EXPERIENCE
+        seasons_played = nrow(df),
+        
+        total_matches = sum(df$matches, na.rm = TRUE),
+        
+        # LONG TERM STRENGTH
+        overall_win_rate =
+          sum(df$W, na.rm = TRUE) /
+          sum(df$matches, na.rm = TRUE),
+        
+        overall_points_rate =
+          sum(3*df$W + df$D, na.rm = TRUE) /
+          sum(3*df$matches, na.rm = TRUE),
+        
+        # RECENT FORM
+        recent_3yr_win_rate =
+          mean(head(df$win_rate, 3), na.rm = TRUE),
+        
+        recent_5yr_win_rate =
+          mean(head(df$win_rate, 5), na.rm = TRUE),
+        
+        weighted_win_rate =
+          weighted.mean(
+            df$win_rate,
+            weights,
+            na.rm = TRUE
+          ),
+        
+        # MOMENTUM
+        form_momentum =
+          weighted.mean(
+            df$win_rate,
+            weights,
+            na.rm = TRUE
+          ) -
+          (
+            sum(df$W, na.rm = TRUE) /
+              sum(df$matches, na.rm = TRUE)
+          ),
+        
+        # TREND
+        trend_win_rate =
+          if(nrow(df) >= 3)
+            coef(lm(win_rate ~ Season, data = df))[2]
+        else
+          NA,
+        
+        # CONSISTENCY
+        win_rate_sd =
+          sd(df$win_rate, na.rm = TRUE),
+        
+        stability_score =
+          1/(1 + sd(df$win_rate, na.rm = TRUE)),
+        
+        # WORLD CUP PEDIGREE
+        wc_appearances =
+          sum(!is.na(df$wc_score)),
+        
+        avg_wc_score =
+          mean(df$wc_score, na.rm = TRUE),
+        
+        best_wc_score =
+          max(df$wc_score, na.rm = TRUE),
+        
+        knockout_rate =
+          mean(df$wc_score >= 2, na.rm = TRUE),
+        
+        quarterfinal_or_better =
+          sum(df$wc_score >= 3, na.rm = TRUE)
+      )
+    }
+}
+
+
+mexico_features <- create_seasonal_features(
+  team_seasonal,
+  team_1
+)
+
+mexico_features
+
+
+south_africa_features <- create_seasonal_features(
+  team_seasonal,
+  team_2
+)
+
+
+##### now the main things ##########

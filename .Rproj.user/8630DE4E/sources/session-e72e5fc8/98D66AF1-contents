@@ -1,0 +1,552 @@
+# ================================================================
+# FIXED: PURE BAYESIAN MODEL WITH REGULARIZATION
+# ================================================================
+
+#' Bayesian match prediction using only Bayes' theorem
+#' Starts with prior P(win) = 0.5 and updates with evidence
+bayesian_predict_match <- function(team1, team2, data, verbose = TRUE, 
+                                   evidence_strength = 0.5, 
+                                   draw_boost = 1.2) {
+  
+  # Standardize team names
+  name_map <- create_team_name_map()
+  team1_std <- standardize_team_name(team1, name_map)
+  team2_std <- standardize_team_name(team2, name_map)
+  
+  if (is.na(team1_std) || is.na(team2_std)) {
+    if (verbose) cat("Warning: Could not standardize team names\n")
+    return(NULL)
+  }
+  
+  # Extract features
+  if (verbose) cat("Extracting features for", team1_std, "...\n")
+  t1_features <- extract_team_features(team1_std, data)
+  
+  if (is.null(t1_features)) {
+    if (verbose) cat("Warning: Could not extract features for", team1_std, "\n")
+    return(NULL)
+  }
+  
+  if (verbose) cat("Extracting features for", team2_std, "...\n")
+  t2_features <- extract_team_features(team2_std, data)
+  
+  if (is.null(t2_features)) {
+    if (verbose) cat("Warning: Could not extract features for", team2_std, "\n")
+    return(NULL)
+  }
+  
+  # Get match info
+  match_info <- data$team_fixtures %>%
+    mutate(
+      first_team = str_trim(first_team),
+      second_team = str_trim(second_team)
+    ) %>%
+    filter(first_team == team1_std & second_team == team2_std) %>%
+    mutate(stadium = str_trim(str_extract(Venue, "^[^,]+"))) %>%
+    left_join(data$stadium, by = "stadium") %>%
+    dplyr::select(Date, first_team, second_team, stadium, city, country,
+                  elevation_m, avg_temp_c, avg_humidity_pct)
+  
+  # If no match found, try swapping
+  if (nrow(match_info) == 0) {
+    match_info <- data$team_fixtures %>%
+      mutate(
+        first_team = str_trim(first_team),
+        second_team = str_trim(second_team)
+      ) %>%
+      filter(first_team == team2_std & second_team == team1_std) %>%
+      mutate(stadium = str_trim(str_extract(Venue, "^[^,]+"))) %>%
+      left_join(data$stadium, by = "stadium") %>%
+      dplyr::select(Date, first_team, second_team, stadium, city, country,
+                    elevation_m, avg_temp_c, avg_humidity_pct)
+  }
+  
+  # Head to head data
+  h2h_data <- data$team_head_head %>%
+    filter(league == team1_std & opponent == team2_std)
+  
+  # ================================================================
+  # BAYESIAN UPDATING - START WITH 50% PRIOR
+  # ================================================================
+  
+  # Prior odds: 1:1 (50% chance each)
+  prior_odds <- 1.0
+  prior_prob <- 0.5
+  
+  # Store likelihood ratios and posterior probabilities for evidence tracking
+  likelihood_ratios <- c()
+  posterior_probs <- c()
+  evidence_names <- c()
+  
+  cat("\n", rep("=", 60), "\n")
+  cat("PURE BAYESIAN PREDICTION\n")
+  cat(rep("=", 60), "\n")
+  cat("\nStarting Prior: P(win) = 50.0%\n\n")
+  cat(sprintf("Evidence Strength: %.2f (lower = more conservative)\n", evidence_strength))
+  cat(rep("-", 60), "\n\n")
+  
+  # ================================================================
+  # EVIDENCE 1: Head-to-Head Record
+  # ================================================================
+  
+  h2h_likelihood <- 1.0
+  
+  if (nrow(h2h_data) > 0) {
+    h2h <- h2h_data[1, ]
+    total <- h2h$MP
+    if (is.numeric(total) && total > 0) {
+      team1_h2h_wins <- h2h$W
+      team2_h2h_wins <- h2h$L
+      
+      alpha <- 1 + team1_h2h_wins
+      beta <- 1 + team2_h2h_wins
+      h2h_prob <- alpha / (alpha + beta)
+      
+      # Convert to likelihood ratio with strength parameter
+      h2h_likelihood <- (h2h_prob / (1 - h2h_prob)) ^ evidence_strength
+      h2h_likelihood <- max(0.3, min(3.0, h2h_likelihood))  # Tighter bounds
+      
+      cat(sprintf("Evidence 1: Head-to-Head (%d matches)\n", total))
+      cat(sprintf("  %s: %d wins, %s: %d wins\n", 
+                  team1_std, team1_h2h_wins, team2_std, team2_h2h_wins))
+      cat(sprintf("  H2H probability: %.1f%%\n", h2h_prob * 100))
+      cat(sprintf("  Likelihood Ratio: %.3f\n", h2h_likelihood))
+    }
+  } else {
+    cat("Evidence 1: No head-to-head data available\n")
+    cat("  Likelihood Ratio: 1.000 (neutral)\n")
+  }
+  
+  # Update prior with head-to-head
+  current_odds <- prior_odds * h2h_likelihood
+  current_prob <- current_odds / (1 + current_odds)
+  
+  # Store evidence
+  evidence_names <- c(evidence_names, "Head-to-Head")
+  likelihood_ratios <- c(likelihood_ratios, h2h_likelihood)
+  posterior_probs <- c(posterior_probs, current_prob)
+  
+  cat(sprintf("  Posterior after H2H: %.1f%%\n\n", current_prob * 100))
+  
+  # ================================================================
+  # EVIDENCE 2: FIFA Ranking
+  # ================================================================
+  
+  fifa_likelihood <- 1.0
+  
+  t1_rank <- t1_features$info$FIFA.Rank[1]
+  t2_rank <- t2_features$info$FIFA.Rank[1]
+  
+  if (!is.na(t1_rank) && !is.na(t2_rank) && is.numeric(t1_rank) && is.numeric(t2_rank)) {
+    # Convert rank difference to probability
+    # Using a more conservative scaling
+    rank_diff <- t2_rank - t1_rank
+    fifa_prob <- 0.5 + 0.3 * tanh(rank_diff / 40)  # Max 80%, min 20%
+    fifa_likelihood <- (fifa_prob / (1 - fifa_prob)) ^ evidence_strength
+    fifa_likelihood <- max(0.3, min(3.0, fifa_likelihood))
+    
+    cat("Evidence 2: FIFA Rankings\n")
+    cat(sprintf("  %s: Rank #%d\n", team1_std, t1_rank))
+    cat(sprintf("  %s: Rank #%d\n", team2_std, t2_rank))
+    cat(sprintf("  Ranking probability: %.1f%%\n", fifa_prob * 100))
+    cat(sprintf("  Likelihood Ratio: %.3f\n", fifa_likelihood))
+  } else {
+    cat("Evidence 2: No ranking data available\n")
+    cat("  Likelihood Ratio: 1.000 (neutral)\n")
+  }
+  
+  # Update with FIFA ranking
+  current_odds <- current_odds * fifa_likelihood
+  current_prob <- current_odds / (1 + current_odds)
+  
+  evidence_names <- c(evidence_names, "FIFA Ranking")
+  likelihood_ratios <- c(likelihood_ratios, fifa_likelihood)
+  posterior_probs <- c(posterior_probs, current_prob)
+  
+  cat(sprintf("  Posterior after Rankings: %.1f%%\n\n", current_prob * 100))
+  
+  # ================================================================
+  # EVIDENCE 3: Recent Form (Last 5 matches)
+  # ================================================================
+  
+  form_likelihood <- 1.0
+  
+  t1_form <- t1_features$recent_form$win_rate_recent[1]
+  t2_form <- t2_features$recent_form$win_rate_recent[1]
+  
+  if (!is.na(t1_form) && !is.na(t2_form) && is.numeric(t1_form) && is.numeric(t2_form)) {
+    # Smooth the form with a prior
+    t1_smooth <- (t1_form * 3 + 0.5) / (3 + 1)
+    t2_smooth <- (t2_form * 3 + 0.5) / (3 + 1)
+    
+    form_odds <- (t1_smooth / (1 - t1_smooth)) / (t2_smooth / (1 - t2_smooth))
+    form_likelihood <- form_odds ^ evidence_strength
+    form_likelihood <- max(0.3, min(3.0, form_likelihood))
+    
+    cat("Evidence 3: Recent Form (Last 5 matches)\n")
+    cat(sprintf("  %s: %.1f%% win rate\n", team1_std, t1_form * 100))
+    cat(sprintf("  %s: %.1f%% win rate\n", team2_std, t2_form * 100))
+    cat(sprintf("  Likelihood Ratio: %.3f\n", form_likelihood))
+  } else {
+    cat("Evidence 3: No recent form data available\n")
+    cat("  Likelihood Ratio: 1.000 (neutral)\n")
+  }
+  
+  # Update with recent form
+  current_odds <- current_odds * form_likelihood
+  current_prob <- current_odds / (1 + current_odds)
+  
+  evidence_names <- c(evidence_names, "Recent Form")
+  likelihood_ratios <- c(likelihood_ratios, form_likelihood)
+  posterior_probs <- c(posterior_probs, current_prob)
+  
+  cat(sprintf("  Posterior after Recent Form: %.1f%%\n\n", current_prob * 100))
+  
+  # ================================================================
+  # EVIDENCE 4: World Cup Experience
+  # ================================================================
+  
+  wc_likelihood <- 1.0
+  
+  t1_wc <- t1_features$seasonal$wc_appearances[1]
+  t2_wc <- t2_features$seasonal$wc_appearances[1]
+  
+  if (!is.na(t1_wc) && !is.na(t2_wc) && is.numeric(t1_wc) && is.numeric(t2_wc)) {
+    # Use log scale with diminishing returns
+    wc_ratio <- log(t1_wc + 1) / log(t2_wc + 1)
+    wc_prob <- 0.5 + 0.3 * tanh(log(wc_ratio) / 2)
+    wc_likelihood <- (wc_prob / (1 - wc_prob)) ^ evidence_strength
+    wc_likelihood <- max(0.3, min(3.0, wc_likelihood))
+    
+    cat("Evidence 4: World Cup Experience\n")
+    cat(sprintf("  %s: %d appearances\n", team1_std, t1_wc))
+    cat(sprintf("  %s: %d appearances\n", team2_std, t2_wc))
+    cat(sprintf("  Likelihood Ratio: %.3f\n", wc_likelihood))
+  } else {
+    cat("Evidence 4: No WC experience data available\n")
+    cat("  Likelihood Ratio: 1.000 (neutral)\n")
+  }
+  
+  # Update with World Cup experience
+  current_odds <- current_odds * wc_likelihood
+  current_prob <- current_odds / (1 + current_odds)
+  
+  evidence_names <- c(evidence_names, "WC Experience")
+  likelihood_ratios <- c(likelihood_ratios, wc_likelihood)
+  posterior_probs <- c(posterior_probs, current_prob)
+  
+  cat(sprintf("  Posterior after WC Experience: %.1f%%\n\n", current_prob * 100))
+  
+  # ================================================================
+  # EVIDENCE 5: Squad Quality (Average Overall Rating)
+  # ================================================================
+  
+  squad_likelihood <- 1.0
+  
+  t1_squad <- t1_features$info$Avg.Overall[1]
+  t2_squad <- t2_features$info$Avg.Overall[1]
+  
+  if (!is.na(t1_squad) && !is.na(t2_squad) && is.numeric(t1_squad) && is.numeric(t2_squad)) {
+    # Squad quality difference with conservative scaling
+    squad_diff <- (t1_squad - t2_squad) / 15  # Reduced sensitivity
+    squad_prob <- 0.5 + 0.3 * tanh(squad_diff)
+    squad_likelihood <- (squad_prob / (1 - squad_prob)) ^ evidence_strength
+    squad_likelihood <- max(0.3, min(3.0, squad_likelihood))
+    
+    cat("Evidence 5: Squad Quality\n")
+    cat(sprintf("  %s: %.1f avg rating\n", team1_std, t1_squad))
+    cat(sprintf("  %s: %.1f avg rating\n", team2_std, t2_squad))
+    cat(sprintf("  Likelihood Ratio: %.3f\n", squad_likelihood))
+  } else {
+    cat("Evidence 5: No squad data available\n")
+    cat("  Likelihood Ratio: 1.000 (neutral)\n")
+  }
+  
+  # Update with squad quality
+  current_odds <- current_odds * squad_likelihood
+  current_prob <- current_odds / (1 + current_odds)
+  
+  evidence_names <- c(evidence_names, "Squad Quality")
+  likelihood_ratios <- c(likelihood_ratios, squad_likelihood)
+  posterior_probs <- c(posterior_probs, current_prob)
+  
+  cat(sprintf("  Posterior after Squad Quality: %.1f%%\n\n", current_prob * 100))
+  
+  # ================================================================
+  # EVIDENCE 6: Home Advantage (if applicable)
+  # ================================================================
+  
+  home_likelihood <- 1.0
+  
+  if (nrow(match_info) > 0 && !is.na(match_info$country[1])) {
+    if (match_info$country[1] == team1_std) {
+      home_likelihood <- 1.3 ^ evidence_strength  # Reduced from 1.5
+      home_likelihood <- min(home_likelihood, 1.5)
+      cat("Evidence 6: Home Advantage\n")
+      cat(sprintf("  %s is playing at home (%s)\n", 
+                  team1_std, match_info$stadium[1]))
+      cat(sprintf("  Likelihood Ratio: %.3f\n", home_likelihood))
+    } else if (match_info$country[1] == team2_std) {
+      home_likelihood <- (1/1.3) ^ evidence_strength
+      home_likelihood <- max(home_likelihood, 0.67)
+      cat("Evidence 6: Home Advantage\n")
+      cat(sprintf("  %s is playing at home (%s)\n", 
+                  team2_std, match_info$stadium[1]))
+      cat(sprintf("  Likelihood Ratio: %.3f\n", home_likelihood))
+    } else {
+      cat("Evidence 6: Neutral venue\n")
+      cat("  Likelihood Ratio: 1.000 (neutral)\n")
+    }
+  } else {
+    cat("Evidence 6: No venue information\n")
+    cat("  Likelihood Ratio: 1.000 (neutral)\n")
+  }
+  
+  # Update with home advantage
+  current_odds <- current_odds * home_likelihood
+  current_prob <- current_odds / (1 + current_odds)
+  
+  evidence_names <- c(evidence_names, "Home Advantage")
+  likelihood_ratios <- c(likelihood_ratios, home_likelihood)
+  posterior_probs <- c(posterior_probs, current_prob)
+  
+  cat(sprintf("  Posterior after Home Advantage: %.1f%%\n\n", current_prob * 100))
+  
+  # ================================================================
+  # EVIDENCE 7: Altitude Factor
+  # ================================================================
+  
+  altitude_likelihood <- 1.0
+  
+  if (nrow(match_info) > 0 && !is.na(match_info$elevation_m[1])) {
+    elevation <- match_info$elevation_m[1]
+    if (elevation > 1500) {
+      t1_country <- t1_features$info$Country[1]
+      t2_country <- t2_features$info$Country[1]
+      
+      high_alt_countries <- c("Mexico", "Colombia", "Ecuador", "Bolivia", "Peru", 
+                              "South Africa", "Ethiopia", "Kenya", "Morocco")
+      
+      t1_alt_adapted <- t1_country %in% high_alt_countries
+      t2_alt_adapted <- t2_country %in% high_alt_countries
+      
+      if (t1_alt_adapted && !t2_alt_adapted) {
+        altitude_likelihood <- 1.2 ^ evidence_strength
+        altitude_likelihood <- min(altitude_likelihood, 1.3)
+        cat("Evidence 7: Altitude Advantage\n")
+        cat(sprintf("  %s is adapted to high altitude (%dm)\n", team1_std, elevation))
+        cat(sprintf("  Likelihood Ratio: %.3f\n", altitude_likelihood))
+      } else if (!t1_alt_adapted && t2_alt_adapted) {
+        altitude_likelihood <- (1/1.2) ^ evidence_strength
+        altitude_likelihood <- max(altitude_likelihood, 0.77)
+        cat("Evidence 7: Altitude Advantage\n")
+        cat(sprintf("  %s is adapted to high altitude (%dm)\n", team2_std, elevation))
+        cat(sprintf("  Likelihood Ratio: %.3f\n", altitude_likelihood))
+      } else {
+        cat("Evidence 7: Altitude\n")
+        cat(sprintf("  Stadium at %dm elevation\n", elevation))
+        cat("  Likelihood Ratio: 1.000 (neutral)\n")
+      }
+    } else {
+      cat("Evidence 7: Altitude\n")
+      cat(sprintf("  Stadium at %dm elevation (low altitude)\n", elevation))
+      cat("  Likelihood Ratio: 1.000 (neutral)\n")
+    }
+  } else {
+    cat("Evidence 7: No altitude data available\n")
+    cat("  Likelihood Ratio: 1.000 (neutral)\n")
+  }
+  
+  # Update with altitude
+  current_odds <- current_odds * altitude_likelihood
+  current_prob <- current_odds / (1 + current_odds)
+  
+  evidence_names <- c(evidence_names, "Altitude")
+  likelihood_ratios <- c(likelihood_ratios, altitude_likelihood)
+  posterior_probs <- c(posterior_probs, current_prob)
+  
+  cat(sprintf("  Posterior after Altitude: %.1f%%\n\n", current_prob * 100))
+  
+  # ================================================================
+  # FINAL POSTERIOR PROBABILITY WITH DRAW BOOST
+  # ================================================================
+  
+  # Calibrate three-way outcome (Win/Draw/Loss)
+  # Boost draw probability for more realistic outcomes
+  probs <- calibrate_three_way(current_prob)
+  
+  # Boost draw probability (draw is more common in football than model suggests)
+  draw_boost_factor <- draw_boost
+  probs["draw"] <- probs["draw"] * draw_boost_factor
+  # Re-normalize
+  total <- sum(probs)
+  probs <- probs / total
+  
+  # Ensure minimum probabilities
+  probs <- pmax(probs, 0.05)
+  probs <- probs / sum(probs)
+  
+  # Display final results
+  cat(rep("=", 60), "\n")
+  cat("FINAL PREDICTION\n")
+  cat(rep("=", 60), "\n")
+  
+  cat(sprintf("\n  Prior Probability: %.1f%%\n", prior_prob * 100))
+  cat(sprintf("  Posterior Odds: %.3f:1\n", current_odds))
+  cat(sprintf("  Posterior Probability: %.1f%%\n\n", current_prob * 100))
+  
+  cat("Three-Way Outcome Probabilities:\n")
+  cat(sprintf("  %s Win: %.1f%%\n", team1_std, probs["win"] * 100))
+  cat(sprintf("  Draw: %.1f%%\n", probs["draw"] * 100))
+  cat(sprintf("  %s Win: %.1f%%\n", team2_std, probs["loss"] * 100))
+  cat("\n", rep("=", 60), "\n\n")
+  
+  # Create evidence dataframe
+  evidence_df <- data.frame(
+    Evidence = evidence_names,
+    Likelihood_Ratio = round(likelihood_ratios, 3),
+    Posterior_Prob = round(posterior_probs * 100, 1)
+  )
+  
+  return(list(
+    team1 = team1_std,
+    team2 = team2_std,
+    prior_probability = prior_prob,
+    posterior_odds = current_odds,
+    posterior_probability = current_prob,
+    probabilities = data.frame(
+      Outcome = c(paste(team1_std, "Win"), "Draw", paste(team2_std, "Win")),
+      Probability = c(probs["win"], probs["draw"], probs["loss"]) * 100
+    ),
+    evidence = evidence_df,
+    match_info = match_info,
+    features = list(team1 = t1_features, team2 = t2_features)
+  ))
+}
+
+# ================================================================
+# MAIN EXECUTION - BAYESIAN MODEL WITH REALISTIC DRAWS
+# ================================================================
+
+# Load data with standardization
+data <- load_wc_data_standardized()
+
+# Test a single match with conservative settings
+result <- bayesian_predict_match("Mexico", "South Africa", data, 
+                                 verbose = TRUE,
+                                 evidence_strength = 0.4,  # More conservative
+                                 draw_boost = 1.5)         # Boost draw probability
+
+# Access components
+result$probabilities
+result$evidence
+
+predict_all_matches_bayesian <- function(fixtures_data, data, verbose = TRUE,
+                                         evidence_strength = 0.4,
+                                         draw_boost = 1.5) {
+  
+  # Initialize result columns
+  fixtures_data$prob_team1_win <- NA_real_
+  fixtures_data$prob_draw <- NA_real_
+  fixtures_data$prob_team2_win <- NA_real_
+  fixtures_data$most_likely <- NA_character_
+  fixtures_data$confidence <- NA_real_
+  
+  # Get total number of valid matches
+  valid_matches <- which(!is.na(fixtures_data$second_team) &
+                           !grepl("Round", fixtures_data$first_team) &
+                           !grepl("Quarterfinal", fixtures_data$first_team) &
+                           !grepl("Semifinal", fixtures_data$first_team) &
+                           !grepl("Final", fixtures_data$first_team) &
+                           !grepl("play-off", fixtures_data$first_team))
+  total <- length(valid_matches)
+  
+  cat("\n", rep("=", 60), "\n")
+  cat("PREDICTING ALL GROUP STAGE MATCHES (PURE BAYESIAN)\n")
+  cat("Total matches to predict:", total, "\n")
+  cat(sprintf("Evidence Strength: %.2f\n", evidence_strength))
+  cat(sprintf("Draw Boost: %.2f\n", draw_boost))
+  cat(rep("=", 60), "\n\n")
+  
+  # Loop through each row
+  for (i in 1:nrow(fixtures_data)) {
+    
+    # Skip invalid matches
+    if (is.na(fixtures_data$second_team[i]) ||
+        grepl("Round", fixtures_data$first_team[i]) ||
+        grepl("Quarterfinal", fixtures_data$first_team[i]) ||
+        grepl("Semifinal", fixtures_data$first_team[i]) ||
+        grepl("Final", fixtures_data$first_team[i]) ||
+        grepl("play-off", fixtures_data$first_team[i])) {
+      next
+    }
+    
+    team1 <- fixtures_data$first_team[i]
+    team2 <- fixtures_data$second_team[i]
+    
+    if (verbose) {
+      cat(sprintf("\n[%d/%d] Predicting: %s vs %s\n",
+                  i, nrow(fixtures_data), team1, team2))
+    }
+    
+    tryCatch({
+      # Run Bayesian prediction with conservative settings
+      result <- bayesian_predict_match(team1, team2, data, 
+                                       verbose = FALSE,
+                                       evidence_strength = evidence_strength,
+                                       draw_boost = draw_boost)
+      
+      if (is.null(result)) {
+        if (verbose) cat("  SKIPPED: Could not generate prediction\n")
+        next
+      }
+      
+      # Extract probabilities
+      prob_team1 <- result$probabilities$Probability[1]
+      prob_draw <- result$probabilities$Probability[2]
+      prob_team2 <- result$probabilities$Probability[3]
+      
+      # Store results
+      fixtures_data$prob_team1_win[i] <- round(prob_team1, 1)
+      fixtures_data$prob_draw[i] <- round(prob_draw, 1)
+      fixtures_data$prob_team2_win[i] <- round(prob_team2, 1)
+      
+      # Determine most likely outcome
+      probs <- c(prob_team1, prob_draw, prob_team2)
+      max_prob <- max(probs)
+      outcome <- c(paste(team1, "Win"), "Draw", paste(team2, "Win"))[which.max(probs)]
+      
+      fixtures_data$most_likely[i] <- outcome
+      fixtures_data$confidence[i] <- round(max_prob, 1)
+      
+      if (verbose) {
+        cat(sprintf("  %s: %.1f%% | Draw: %.1f%% | %s: %.1f%%\n",
+                    team1, prob_team1, prob_draw, team2, prob_team2))
+        cat(sprintf("  → Most likely: %s (%.1f%%)\n", outcome, max_prob))
+        cat("  ──────────────────────────────────────────────\n")
+      }
+      
+    }, error = function(e) {
+      if (verbose) {
+        cat(sprintf("  ERROR: %s\n", e$message))
+        cat("  ──────────────────────────────────────────────\n")
+      }
+    })
+  }
+  
+  cat("\n", rep("=", 60), "\n")
+  cat("PREDICTION COMPLETE!\n")
+  cat(rep("=", 60), "\n\n")
+  
+  return(fixtures_data)
+}
+
+# Predict all matches with realistic settings
+predicted <- predict_all_matches_bayesian(fixtures, data, 
+                                          verbose = TRUE,
+                                          evidence_strength = 1,
+                                          draw_boost = 1)
+
+# View results
+View(predicted)
+

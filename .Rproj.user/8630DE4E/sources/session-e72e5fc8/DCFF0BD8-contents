@@ -1,0 +1,69 @@
+library(readxl)
+library(googlesheets4)
+library(dplyr)
+library(purrr)
+library(future)
+library(furrr)
+
+plan(multisession, workers = 8)
+
+dir.create("football_data", showWarnings = FALSE)
+
+master <- read_excel("~/Downloads/Owned.xlsx")
+
+## Helper: flatten any list-columns into plain character columns
+## so write.csv() never chokes on mixed-type Google Sheet cells
+fix_list_cols <- function(df){
+  df %>%
+    mutate(across(
+      where(is.list),
+      ~ map_chr(.x, function(cell){
+        if (is.null(cell) || length(cell) == 0) return(NA_character_)
+        paste(unlist(cell), collapse = "; ")
+      })
+    ))
+}
+
+f_data <- future_map(
+  seq_len(nrow(master)),
+  function(i){
+    
+    sheet_name <- master$`Sheet Name`[i]
+    sheet_url  <- master$URL[i]
+    
+    tabs <- sheet_names(sheet_url)
+    
+    result <- list()
+    
+    for(tab in tabs){
+      
+      df <- read_sheet(
+        sheet_url,
+        sheet = tab
+      )
+      
+      df <- fix_list_cols(df)
+      
+      result[[paste0(sheet_name, "_", tab)]] <- df
+      
+      safe_sheet <- gsub("[^A-Za-z0-9_-]", "_", sheet_name)
+      safe_tab   <- gsub("[^A-Za-z0-9_-]", "_", tab)
+      
+      file_name <- file.path(
+        "football_data",
+        paste0(safe_sheet, "_", safe_tab, ".csv")
+      )
+      
+      write.csv(df, file_name, row.names = FALSE)
+      
+    }
+    
+    result
+  }
+)
+
+f_dat <- purrr::flatten(f_data)
+
+cat("Saved", length(f_dat), "CSV files to football_data/\n")
+
+plan(sequential)

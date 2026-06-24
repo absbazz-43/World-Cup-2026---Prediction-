@@ -1,0 +1,79 @@
+library(googlesheets4)
+library(dplyr)
+library(purrr)
+library(future)
+library(furrr)
+
+plan(multisession, workers = 8)
+
+dir.create("football_data", showWarnings = FALSE)
+
+future_walk(
+  seq_len(nrow(master)),
+  function(i){
+    
+    sheet_name <- master$`Sheet Name`[i]
+    sheet_url  <- master$URL[i]
+    
+    cat("Processing:", sheet_name, "\n")
+    
+    tryCatch({
+      
+      tabs <- sheet_names(sheet_url)
+      
+      for(tab in tabs){
+        
+        cat("  Downloading:", tab, "\n")
+        
+        df <- read_sheet(
+          ss = sheet_url,
+          sheet = tab
+        )
+        
+        # Clean filename
+        safe_sheet <- gsub("[^A-Za-z0-9_-]", "_", sheet_name)
+        safe_tab   <- gsub("[^A-Za-z0-9_-]", "_", tab)
+        
+        file_name <- paste0(
+          "football_data/",
+          safe_sheet,
+          "__",
+          safe_tab,
+          ".csv"
+        )
+        
+        write.csv(
+          df,
+          file_name,
+          row.names = FALSE
+        )
+        
+      }
+      
+    }, error = function(e){
+      
+      message(
+        "Failed: ",
+        sheet_name,
+        " : ",
+        e$message
+      )
+      
+    })
+    
+  }
+)
+
+
+files <- list.files(
+  "football_data",
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+
+a_data <- lapply(files, read.csv)
+
+names(all_data) <- tools::file_path_sans_ext(
+  basename(files)
+)

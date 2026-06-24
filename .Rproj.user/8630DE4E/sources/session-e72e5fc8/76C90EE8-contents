@@ -1,0 +1,46 @@
+install.packages(c("googlesheets4", "dplyr", "stringr", "purrr"))
+
+library(googlesheets4)
+library(dplyr)
+library(stringr)
+library(purrr)
+
+gs4_auth()
+
+
+install.packages(c("future", "furrr"))
+
+library(furrr)
+
+plan(multisession, workers = 8)
+
+library(readxl)
+
+master <- read_excel("~/Downloads/Owned.xlsx")
+
+all_data <- future_map(
+  seq_len(nrow(master)),
+  function(i){
+
+    sheet_name <- master$`Sheet Name`[i]
+    sheet_url  <- master$URL[i]
+
+    tabs <- sheet_names(sheet_url)
+
+    result <- list()
+
+    for(tab in tabs){
+
+      result[[paste0(sheet_name,"_",tab)]] <-
+        read_sheet(
+          sheet_url,
+          sheet = tab
+        )
+
+    }
+
+    result
+  }
+)
+
+all_dat <- purrr::flatten(all_data)

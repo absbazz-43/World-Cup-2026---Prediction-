@@ -1,0 +1,50 @@
+library(googlesheets4)
+library(dplyr)
+library(purrr)
+library(future)
+library(furrr)
+
+plan(multisession, workers = 8)
+
+dir.create("football_data", showWarnings = FALSE)
+
+all_data <- future_map(
+  seq_len(nrow(master)),
+  function(i){
+    sheet_name <- master$`Sheet Name`[i]
+    sheet_url  <- master$URL[i]
+    tabs <- sheet_names(sheet_url)
+    result <- list()
+    for(tab in tabs){
+      result[[paste0(sheet_name, "_", tab)]] <-
+        read_sheet(
+          sheet_url,
+          sheet = tab
+        )
+    }
+    result
+  }
+)
+
+all_dat <- purrr::flatten(all_data)
+
+## ------------------------------------------------------------
+## Save every element of the flattened list as its own CSV
+## ------------------------------------------------------------
+iwalk(
+  all_dat,
+  function(df, name){
+    
+    safe_name <- gsub("[^A-Za-z0-9_-]", "_", name)
+    
+    file_name <- file.path("football_data", paste0(safe_name, ".csv"))
+    
+    write.csv(df, file_name, row.names = FALSE)
+    
+    cat("Saved:", file_name, "\n")
+  }
+)
+
+cat("\nDone. Saved", length(all_dat), "CSV files to football_data/\n")
+
+plan(sequential)

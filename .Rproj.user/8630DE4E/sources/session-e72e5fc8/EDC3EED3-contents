@@ -1,0 +1,830 @@
+# ================================================================
+# COMPLETE BAYESIAN WORLD CUP PREDICTION SYSTEM (FIXED VERSION)
+# ================================================================
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(tibble)
+
+# ================================================================
+# PART 1: HELPER FUNCTIONS
+# ================================================================
+
+#' Extract country from opponent string
+extract_country <- function(x) {
+  if (is.null(x) || length(x) == 0) return("")
+  x <- str_remove_all(x, "\\(.*?\\)")
+  x <- str_remove_all(x, "^v\\s+")
+  x <- str_trim(x)
+  return(x)
+}
+
+#' Convert raw values to probability-like signal using logistic scaling
+compute_signal <- function(val1, val2, higher_is_better = TRUE) {
+  if (is.na(val1) || is.na(val2)) return(0.5)
+  if (!is.numeric(val1) || !is.numeric(val2)) return(0.5)
+  diff <- if (higher_is_better) val1 - val2 else val2 - val1
+  1 / (1 + exp(-diff))
+}
+
+#' Calibrate three-way outcome probabilities from win probability
+calibrate_three_way <- function(p_win) {
+  if (is.na(p_win) || !is.numeric(p_win)) p_win <- 0.5
+  p_win <- max(0.05, min(0.95, p_win))
+  base_draw <- 0.30 - 0.28 * abs(p_win - 0.5)
+  base_draw <- max(base_draw, 0.15)
+  p_loss <- 1 - p_win - base_draw
+  p_loss <- max(p_loss, 0.05)
+  total <- p_win + base_draw + p_loss
+  c(
+    win  = p_win / total,
+    draw = base_draw / total,
+    loss = p_loss / total
+  )
+}
+
+# ================================================================
+# PART 2: DATA LOADING FUNCTION
+# ================================================================
+
+load_wc_data <- function(data_dir = "~/Documents/wc_predictpr/Processed_data/") {
+  list(
+    team_data = read.csv(file.path(data_dir, "team_processed.csv")),
+    team_wc_history = read.csv(file.path(data_dir, "team_wc_history.csv")),
+    team_recent_form = read.csv(file.path(data_dir, "team_recent_form.csv")),
+    team_head_head = read.csv(file.path(data_dir, "team_head_head.csv")),
+    team_seasonal = read.csv(file.path(data_dir, "seasonal.csv")),
+    team_players = read.csv(file.path(data_dir, "team_players.csv")),
+    team_fixtures = read.csv(file.path(data_dir, "fixtures.csv")),
+    stadium = read.csv(file.path(data_dir, "stadium_info.csv")),
+    country_climate = read.csv(file.path(data_dir, "country_climate.csv"))
+  )
+}
+
+# ================================================================
+# PART 3: FEATURE EXTRACTION FUNCTIONS
+# ================================================================
+
+#' Create seasonal features for a team
+create_seasonal_features <- function(data, team_name) {
+  team_data <- data %>%
+    filter(tolower(Squad) == tolower(team_name))
+  
+  if (nrow(team_data) == 0) {
+    return(tibble(
+      seasons_played = 0,
+      total_matches = 0,
+      overall_win_rate = 0.5,
+      overall_points_rate = 0.5,
+      recent_3yr_win_rate = 0.5,
+      recent_5yr_win_rate = 0.5,
+      weighted_win_rate = 0.5,
+      form_momentum = 0,
+      trend_win_rate = 0,
+      win_rate_sd = 0,
+      stability_score = 0.5,
+      wc_appearances = 0,
+      avg_wc_score = 0.5,
+      best_wc_score = 0.5,
+      knockout_rate = 0.5,
+      quarterfinal_or_better = 0
+    ))
+  }
+  
+  team_data %>%
+    mutate(
+      Season = as.numeric(as.character(Season)),
+      matches = W + D + L,
+      win_rate = ifelse(matches > 0, W / matches, NA),
+      points_rate = ifelse(matches > 0, (3*W + D)/(3*matches), NA),
+      wc_score = case_when(
+        World.Cup == "Group stage" ~ 1,
+        World.Cup == "First round" ~ 1,
+        World.Cup == "First group stage" ~ 1,
+        World.Cup == "Round of 16" ~ 2,
+        World.Cup == "Quarter-finals" ~ 3,
+        World.Cup == "Semi-finals" ~ 4,
+        World.Cup == "Runner-up" ~ 5,
+        World.Cup == "2nd - Final" ~ 5,
+        World.Cup == "Champions" ~ 6,
+        World.Cup == "1st - Final" ~ 6,
+        World.Cup == "3rd - Third-place match" ~ 4,
+        World.Cup == "4th - Third-place match" ~ 3,
+        TRUE ~ NA_real_
+      )
+    ) %>%
+    arrange(desc(Season)) %>%
+    {
+      df <- .
+      weights <- exp(seq(0, -2, length.out = nrow(df)))
+      tibble(
+        seasons_played = nrow(df),
+        total_matches = sum(df$matches, na.rm = TRUE),
+        overall_win_rate = sum(df$W, na.rm = TRUE) / max(sum(df$matches, na.rm = TRUE), 1),
+        overall_points_rate = sum(3*df$W + df$D, na.rm = TRUE) / max(sum(3*df$matches, na.rm = TRUE), 1),
+        recent_3yr_win_rate = mean(head(df$win_rate, 3), na.rm = TRUE),
+        recent_5yr_win_rate = mean(head(df$win_rate, 5), na.rm = TRUE),
+        weighted_win_rate = weighted.mean(df$win_rate, weights, na.rm = TRUE),
+        form_momentum = weighted.mean(df$win_rate, weights, na.rm = TRUE) - 
+          (sum(df$W, na.rm = TRUE) / max(sum(df$matches, na.rm = TRUE), 1)),
+        trend_win_rate = if(nrow(df) >= 3) coef(lm(win_rate ~ Season, data = df))[2] else 0,
+        win_rate_sd = sd(df$win_rate, na.rm = TRUE),
+        stability_score = 1/(1 + sd(df$win_rate, na.rm = TRUE)),
+        wc_appearances = sum(!is.na(df$wc_score)),
+        avg_wc_score = mean(df$wc_score, na.rm = TRUE),
+        best_wc_score = max(df$wc_score, na.rm = TRUE),
+        knockout_rate = mean(df$wc_score >= 2, na.rm = TRUE),
+        quarterfinal_or_better = sum(df$wc_score >= 3, na.rm = TRUE)
+      )
+    }
+}
+
+#' Extract all features for a team
+extract_team_features <- function(team_name, data) {
+  
+  # Find team in data - try exact match first, then case-insensitive
+  team_info <- data$team_data %>%
+    filter(tolower(Country) == tolower(team_name))
+  
+  if (nrow(team_info) == 0) {
+    warning(paste("No team data found for", team_name))
+    return(NULL)
+  }
+  
+  # Join with climate data if available
+  if ("country_climate" %in% names(data) && nrow(data$country_climate) > 0) {
+    team_info <- team_info %>%
+      left_join(data$country_climate, by = c("Country" = "country"))
+  }
+  
+  # World Cup history features
+  wc_data <- data$team_wc_history %>%
+    filter(tolower(Squad) == tolower(team_name))
+  
+  if (nrow(wc_data) > 0) {
+    wc_features <- wc_data %>%
+      summarise(
+        total_tournaments = n_distinct(Season),
+        total_matches = sum(MP, na.rm = TRUE),
+        total_wins = sum(W, na.rm = TRUE),
+        total_draws = sum(D, na.rm = TRUE),
+        total_losses = sum(L, na.rm = TRUE),
+        goals_for = sum(GF, na.rm = TRUE),
+        goals_against = sum(GA, na.rm = TRUE),
+        goal_diff = sum(GD, na.rm = TRUE),
+        total_points = sum(Pts, na.rm = TRUE),
+        avg_points_per_tournament = mean(Pts, na.rm = TRUE),
+        avg_goals_for = mean(GF, na.rm = TRUE),
+        avg_goals_against = mean(GA, na.rm = TRUE),
+        win_rate = sum(W, na.rm = TRUE) / max(sum(MP, na.rm = TRUE), 1),
+        draw_rate = sum(D, na.rm = TRUE) / max(sum(MP, na.rm = TRUE), 1),
+        loss_rate = sum(L, na.rm = TRUE) / max(sum(MP, na.rm = TRUE), 1),
+        consistency_pts = sd(Pts, na.rm = TRUE),
+        attack_strength = sum(GF, na.rm = TRUE) / max(sum(MP, na.rm = TRUE), 1),
+        defense_weakness = sum(GA, na.rm = TRUE) / max(sum(MP, na.rm = TRUE), 1),
+        net_strength = (sum(GF, na.rm = TRUE) - sum(GA, na.rm = TRUE)) / max(sum(MP, na.rm = TRUE), 1),
+        experience = n_distinct(Season),
+        knockout_appearances = sum(LgRank %in% c("R16", "QF", "SF", "F"), na.rm = TRUE),
+        group_stage_failures = sum(LgRank == "GR", na.rm = TRUE),
+        best_points = max(Pts, na.rm = TRUE),
+        worst_points = min(Pts, na.rm = TRUE),
+        best_goal_diff = max(GD, na.rm = TRUE),
+        worst_goal_diff = min(GD, na.rm = TRUE)
+      )
+  } else {
+    wc_features <- tibble(
+      total_tournaments = 0,
+      total_matches = 0,
+      total_wins = 0,
+      total_draws = 0,
+      total_losses = 0,
+      goals_for = 0,
+      goals_against = 0,
+      goal_diff = 0,
+      total_points = 0,
+      avg_points_per_tournament = 0,
+      avg_goals_for = 0,
+      avg_goals_against = 0,
+      win_rate = 0.5,
+      draw_rate = 0.3,
+      loss_rate = 0.3,
+      consistency_pts = 0,
+      attack_strength = 1,
+      defense_weakness = 1,
+      net_strength = 0,
+      experience = 0,
+      knockout_appearances = 0,
+      group_stage_failures = 0,
+      best_points = 0,
+      worst_points = 0,
+      best_goal_diff = 0,
+      worst_goal_diff = 0
+    )
+  }
+  
+  # Recent form summary - FIXED: Use dplyr::select explicitly
+  team_data_subset <- data$team_data %>%
+    dplyr::select(Country, FIFA.Rank, Avg.Overall, win_pct)
+  
+  recent_data <- data$team_recent_form %>%
+    mutate(
+      Opponent_clean = extract_country(Opponent),
+      GF = as.numeric(as.character(GF)),
+      GA = as.numeric(as.character(GA)),
+      win = as.integer(Result == "W"),
+      draw = as.integer(Result == "D"),
+      loss = as.integer(Result == "L"),
+      home = as.integer(Venue == "Home")
+    ) %>%
+    left_join(team_data_subset, by = c("Opponent_clean" = "Country")) %>%
+    rename(
+      opp_rank = FIFA.Rank,
+      opp_strength = Avg.Overall,
+      opp_win_pct = win_pct
+    ) %>%
+    mutate(opponent_qualified = as.integer(!is.na(opp_rank))) %>%
+    filter(tolower(league) == tolower(team_name))
+  
+  if (nrow(recent_data) > 0) {
+    recent_form <- recent_data %>%
+      summarise(
+        matches = n(),
+        wins = sum(win, na.rm = TRUE),
+        draws = sum(draw, na.rm = TRUE),
+        losses = sum(loss, na.rm = TRUE),
+        win_rate_recent = mean(win, na.rm = TRUE),
+        goals_for_recent = sum(GF, na.rm = TRUE),
+        goals_against_recent = sum(GA, na.rm = TRUE),
+        goal_diff_recent = sum(GF - GA, na.rm = TRUE),
+        avg_goals_for = mean(GF, na.rm = TRUE),
+        avg_goals_against = mean(GA, na.rm = TRUE),
+        home_win_rate = ifelse(sum(home == 1) > 0, mean(win[home == 1], na.rm = TRUE), 0.5),
+        away_win_rate = ifelse(sum(home == 0) > 0, mean(win[home == 0], na.rm = TRUE), 0.5),
+        avg_opponent_rank = mean(opp_rank, na.rm = TRUE),
+        avg_opponent_strength = mean(opp_strength, na.rm = TRUE),
+        avg_opponent_win_pct = mean(opp_win_pct, na.rm = TRUE),
+        tough_matches = sum(opp_rank <= 20, na.rm = TRUE),
+        matches_vs_unqualified = sum(opponent_qualified == 0, na.rm = TRUE),
+        win_rate_vs_qualified = ifelse(sum(opponent_qualified == 1) > 0, 
+                                       mean(win[opponent_qualified == 1], na.rm = TRUE), 0.5),
+        last_3_win_rate = mean(head(win, 3), na.rm = TRUE),
+        goal_consistency = sd(GF, na.rm = TRUE)
+      )
+  } else {
+    recent_form <- tibble(
+      matches = 0,
+      wins = 0,
+      draws = 0,
+      losses = 0,
+      win_rate_recent = 0.5,
+      goals_for_recent = 0,
+      goals_against_recent = 0,
+      goal_diff_recent = 0,
+      avg_goals_for = 1,
+      avg_goals_against = 1,
+      home_win_rate = 0.5,
+      away_win_rate = 0.5,
+      avg_opponent_rank = 50,
+      avg_opponent_strength = 50,
+      avg_opponent_win_pct = 0.4,
+      tough_matches = 0,
+      matches_vs_unqualified = 0,
+      win_rate_vs_qualified = 0.5,
+      last_3_win_rate = 0.5,
+      goal_consistency = 1
+    )
+  }
+  
+  # Seasonal features
+  seasonal_features <- create_seasonal_features(data$team_seasonal, team_name)
+  
+  list(
+    info = team_info,
+    wc_history = wc_features,
+    recent_form = recent_form,
+    seasonal = seasonal_features
+  )
+}
+
+# ================================================================
+# PART 4: PREDICTION MODEL
+# ================================================================
+
+#' Bayesian prediction model for match outcomes
+predict_match <- function(team1, team2, data, verbose = TRUE) {
+  
+  # Extract features
+  if (verbose) cat("Extracting features for", team1, "...\n")
+  t1_features <- extract_team_features(team1, data)
+  
+  if (is.null(t1_features)) {
+    stop(paste("Could not extract features for", team1))
+  }
+  
+  if (verbose) cat("Extracting features for", team2, "...\n")
+  t2_features <- extract_team_features(team2, data)
+  
+  if (is.null(t2_features)) {
+    stop(paste("Could not extract features for", team2))
+  }
+  
+  # Get match info - handle the fixtures data properly
+  match_info <- data$team_fixtures %>%
+    mutate(
+      first_team = str_trim(first_team),
+      second_team = str_trim(second_team)
+    ) %>%
+    filter(tolower(first_team) == tolower(team1) & 
+             tolower(second_team) == tolower(team2)) %>%
+    mutate(stadium = str_trim(str_extract(Venue, "^[^,]+"))) %>%
+    left_join(data$stadium, by = "stadium") %>%
+    dplyr::select(Date, first_team, second_team, stadium, city, country, 
+                  elevation_m, avg_temp_c, avg_humidity_pct)
+  
+  # If no match found, try swapping teams
+  if (nrow(match_info) == 0) {
+    match_info <- data$team_fixtures %>%
+      mutate(
+        first_team = str_trim(first_team),
+        second_team = str_trim(second_team)
+      ) %>%
+      filter(tolower(first_team) == tolower(team2) & 
+               tolower(second_team) == tolower(team1)) %>%
+      mutate(stadium = str_trim(str_extract(Venue, "^[^,]+"))) %>%
+      left_join(data$stadium, by = "stadium") %>%
+      dplyr::select(Date, first_team, second_team, stadium, city, country, 
+                    elevation_m, avg_temp_c, avg_humidity_pct)
+  }
+  
+  # Head to head
+  h2h_data <- data$team_head_head %>%
+    filter(tolower(league) == tolower(team1) & 
+             tolower(opponent) == tolower(team2))
+  
+  # ================================================================
+  # Compute signals with safe extraction
+  # ================================================================
+  
+  safe_extract <- function(obj, field, default = 0.5) {
+    if (is.null(obj) || length(obj) == 0) return(default)
+    val <- obj[[field]]
+    if (is.null(val) || length(val) == 0 || !is.numeric(val)) return(default)
+    if (is.na(val) || !is.finite(val)) return(default)
+    return(val)
+  }
+  
+  signals <- list(
+    fifa_rank = compute_signal(
+      safe_extract(t1_features$info, "FIFA.Rank", 50),
+      safe_extract(t2_features$info, "FIFA.Rank", 50),
+      higher_is_better = FALSE
+    ),
+    squad_quality = compute_signal(
+      safe_extract(t1_features$info, "Avg.Overall", 50),
+      safe_extract(t2_features$info, "Avg.Overall", 50)
+    ),
+    top3_quality = compute_signal(
+      safe_extract(t1_features$info, "Top.3", 50),
+      safe_extract(t2_features$info, "Top.3", 50)
+    ),
+    gk_quality = compute_signal(
+      safe_extract(t1_features$info, "GK", 50),
+      safe_extract(t2_features$info, "GK", 50)
+    ),
+    def_quality = compute_signal(
+      safe_extract(t1_features$info, "DEF", 50),
+      safe_extract(t2_features$info, "DEF", 50)
+    ),
+    mid_quality = compute_signal(
+      safe_extract(t1_features$info, "MID", 50),
+      safe_extract(t2_features$info, "MID", 50)
+    ),
+    fwd_quality = compute_signal(
+      safe_extract(t1_features$info, "FWD", 50),
+      safe_extract(t2_features$info, "FWD", 50)
+    ),
+    recent_3yr = compute_signal(
+      safe_extract(t1_features$seasonal, "recent_3yr_win_rate", 0.5),
+      safe_extract(t2_features$seasonal, "recent_3yr_win_rate", 0.5)
+    ),
+    recent_5yr = compute_signal(
+      safe_extract(t1_features$seasonal, "recent_5yr_win_rate", 0.5),
+      safe_extract(t2_features$seasonal, "recent_5yr_win_rate", 0.5)
+    ),
+    weighted_form = compute_signal(
+      safe_extract(t1_features$seasonal, "weighted_win_rate", 0.5),
+      safe_extract(t2_features$seasonal, "weighted_win_rate", 0.5)
+    ),
+    momentum = compute_signal(
+      safe_extract(t1_features$seasonal, "form_momentum", 0),
+      safe_extract(t2_features$seasonal, "form_momentum", 0)
+    ),
+    trend = compute_signal(
+      safe_extract(t1_features$seasonal, "trend_win_rate", 0),
+      safe_extract(t2_features$seasonal, "trend_win_rate", 0)
+    ),
+    stability = compute_signal(
+      safe_extract(t1_features$seasonal, "stability_score", 0.5),
+      safe_extract(t2_features$seasonal, "stability_score", 0.5)
+    ),
+    wc_experience = compute_signal(
+      safe_extract(t1_features$seasonal, "wc_appearances", 0),
+      safe_extract(t2_features$seasonal, "wc_appearances", 0)
+    ),
+    avg_wc_score = compute_signal(
+      safe_extract(t1_features$seasonal, "avg_wc_score", 0.5),
+      safe_extract(t2_features$seasonal, "avg_wc_score", 0.5)
+    ),
+    best_wc_score = compute_signal(
+      safe_extract(t1_features$seasonal, "best_wc_score", 0.5),
+      safe_extract(t2_features$seasonal, "best_wc_score", 0.5)
+    ),
+    knockout_rate = compute_signal(
+      safe_extract(t1_features$seasonal, "knockout_rate", 0.5),
+      safe_extract(t2_features$seasonal, "knockout_rate", 0.5)
+    ),
+    wc_win_rate = compute_signal(
+      safe_extract(t1_features$wc_history, "win_rate", 0.5),
+      safe_extract(t2_features$wc_history, "win_rate", 0.5)
+    ),
+    wc_net_strength = compute_signal(
+      safe_extract(t1_features$wc_history, "net_strength", 0),
+      safe_extract(t2_features$wc_history, "net_strength", 0)
+    ),
+    wc_attack = compute_signal(
+      safe_extract(t1_features$wc_history, "attack_strength", 1),
+      safe_extract(t2_features$wc_history, "attack_strength", 1)
+    ),
+    wc_defense = compute_signal(
+      safe_extract(t1_features$wc_history, "defense_weakness", 1),
+      safe_extract(t2_features$wc_history, "defense_weakness", 1),
+      higher_is_better = FALSE
+    ),
+    recent_win_rate = compute_signal(
+      safe_extract(t1_features$recent_form, "win_rate_recent", 0.5),
+      safe_extract(t2_features$recent_form, "win_rate_recent", 0.5)
+    ),
+    recent_goals_for = compute_signal(
+      safe_extract(t1_features$recent_form, "avg_goals_for", 1),
+      safe_extract(t2_features$recent_form, "avg_goals_for", 1)
+    ),
+    recent_goals_against = compute_signal(
+      safe_extract(t1_features$recent_form, "avg_goals_against", 1),
+      safe_extract(t2_features$recent_form, "avg_goals_against", 1),
+      higher_is_better = FALSE
+    ),
+    win_vs_qualified = compute_signal(
+      safe_extract(t1_features$recent_form, "win_rate_vs_qualified", 0.5),
+      safe_extract(t2_features$recent_form, "win_rate_vs_qualified", 0.5)
+    ),
+    last3_form = compute_signal(
+      safe_extract(t1_features$recent_form, "last_3_win_rate", 0.5),
+      safe_extract(t2_features$recent_form, "last_3_win_rate", 0.5)
+    ),
+    home_advantage = compute_signal(
+      safe_extract(t1_features$recent_form, "home_win_rate", 0.5),
+      safe_extract(t2_features$recent_form, "away_win_rate", 0.5)
+    ),
+    altitude_factor = {
+      mex_alt <- ifelse(!is.na(match_info$elevation_m[1]), match_info$elevation_m[1], 0)
+      # Default altitude for South Africa (Johannesburg ~1400m)
+      sa_alt <- 1400
+      0.5 + 0.3 * (1 - exp(-abs(mex_alt - sa_alt) / 1000))
+    },
+    head_to_head = {
+      if (nrow(h2h_data) > 0) {
+        h2h <- h2h_data[1, ]
+        total <- h2h$MP
+        if (is.numeric(total) && total > 0) {
+          compute_signal(h2h$W / total, h2h$L / total)
+        } else 0.5
+      } else 0.5
+    }
+  )
+  
+  # ================================================================
+  # Weights definition
+  # ================================================================
+  
+  weights <- c(
+    fifa_rank          = 3.0,
+    squad_quality      = 2.5,
+    top3_quality       = 1.5,
+    gk_quality         = 0.8,
+    def_quality        = 1.0,
+    mid_quality        = 1.0,
+    fwd_quality        = 1.0,
+    recent_3yr         = 2.0,
+    recent_5yr         = 1.5,
+    weighted_form      = 2.0,
+    momentum           = 1.0,
+    trend              = 0.8,
+    stability          = 0.5,
+    wc_experience      = 2.0,
+    avg_wc_score       = 1.5,
+    best_wc_score      = 1.0,
+    knockout_rate      = 1.5,
+    wc_win_rate        = 1.5,
+    wc_net_strength    = 1.2,
+    wc_attack          = 1.0,
+    wc_defense         = 1.0,
+    recent_win_rate    = 2.0,
+    recent_goals_for   = 1.0,
+    recent_goals_against = 1.0,
+    win_vs_qualified   = 1.5,
+    last3_form         = 1.5,
+    home_advantage     = 2.5,
+    altitude_factor    = 2.0,
+    head_to_head       = 1.0
+  )
+  
+  # ================================================================
+  # Bayesian aggregation
+  # ================================================================
+  
+  # Build signal vector
+  signal_vec <- setNames(
+    vapply(names(weights), function(nm) {
+      val <- signals[[nm]]
+      if (is.null(val) || length(val) == 0 || is.na(val)) 0.5 else as.numeric(val)[1]
+    }, numeric(1)),
+    names(weights)
+  )
+  
+  # Convert to log-odds
+  log_odds_signals <- log(signal_vec / (1 - signal_vec + 1e-9) + 1e-9)
+  
+  # Weighted sum
+  total_log_odds <- sum(weights * log_odds_signals) / sum(weights)
+  
+  # Raw win probability
+  p_win_raw <- 1 / (1 + exp(-total_log_odds))
+  
+  # Calibrate three-way
+  probs <- calibrate_three_way(p_win_raw)
+  
+  # ================================================================
+  # Return results
+  # ================================================================
+  
+  list(
+    team1 = team1,
+    team2 = team2,
+    probabilities = data.frame(
+      Outcome = c(paste(team1, "Win"), "Draw", paste(team2, "Win")),
+      Probability = c(probs["win"], probs["draw"], probs["loss"]) * 100
+    ),
+    raw_probability = p_win_raw,
+    total_log_odds = total_log_odds,
+    signals = data.frame(
+      Signal = names(signal_vec),
+      Score = round(signal_vec, 3),
+      Weight = weights,
+      LogOdds = round(log_odds_signals, 3),
+      Favours = ifelse(signal_vec > 0.5, team1,
+                       ifelse(signal_vec < 0.5, team2, "Neutral"))
+    ),
+    match_info = match_info,
+    features = list(team1 = t1_features, team2 = t2_features)
+  )
+}
+
+# ================================================================
+# PART 5: VISUALIZATION AND REPORTING
+# ================================================================
+
+#' Print prediction results
+print_prediction <- function(result) {
+  cat("\n")
+  cat(rep("═", 60), "\n")
+  cat("   BAYESIAN WIN PROBABILITY MODEL\n")
+  cat("   ", result$team1, " vs ", result$team2, "\n")
+  if (nrow(result$match_info) > 0 && !is.na(result$match_info$stadium[1])) {
+    cat("   ", result$match_info$stadium[1], " | ", 
+        result$match_info$city[1], "\n")
+  }
+  cat(rep("═", 60), "\n\n")
+  
+  cat("PREDICTED OUTCOMES:\n")
+  cat(sprintf("  %s win      : %5.1f%%\n", 
+              result$team1, result$probabilities$Probability[1]))
+  cat(sprintf("  Draw            : %5.1f%%\n", 
+              result$probabilities$Probability[2]))
+  cat(sprintf("  %s win : %5.1f%%\n", 
+              result$team2, result$probabilities$Probability[3]))
+  cat("\n")
+  
+  cat("TOP 10 INFLUENTIAL FACTORS:\n")
+  top_signals <- result$signals %>%
+    arrange(desc(abs(Score - 0.5))) %>%
+    head(10)
+  print(top_signals, row.names = FALSE)
+  
+  cat("\n")
+  cat(rep("═", 60), "\n")
+}
+
+#' Plot prediction results
+plot_prediction <- function(result) {
+  p1 <- ggplot(result$probabilities, aes(x = Outcome, y = Probability, fill = Outcome)) +
+    geom_bar(stat = "identity", alpha = 0.8) +
+    geom_text(aes(label = sprintf("%.1f%%", Probability)), vjust = -0.5, size = 5) +
+    labs(
+      title = paste(result$team1, "vs", result$team2),
+      subtitle = if (nrow(result$match_info) > 0 && !is.na(result$match_info$stadium[1])) 
+        paste(result$match_info$stadium[1], "|", result$match_info$city[1]) else "",
+      y = "Probability (%)"
+    ) +
+    theme_minimal() +
+    theme(legend.position = "none") +
+    scale_fill_manual(values = c("#006341", "#C9C9C9", "#FFB612")) +
+    ylim(0, 100)
+  
+  # Signal contribution plot
+  signal_contrib <- result$signals %>%
+    mutate(
+      Contribution = (Score - 0.5) * Weight,
+      Direction = ifelse(Score > 0.5, result$team1, 
+                         ifelse(Score < 0.5, result$team2, "Neutral"))
+    ) %>%
+    arrange(desc(abs(Contribution))) %>%
+    head(15)
+  
+  p2 <- ggplot(signal_contrib, aes(x = reorder(Signal, Contribution), 
+                                   y = Contribution, 
+                                   fill = Direction)) +
+    geom_bar(stat = "identity") +
+    coord_flip() +
+    labs(
+      title = "Signal Contributions",
+      x = "",
+      y = "Weighted Contribution"
+    ) +
+    theme_minimal() +
+    scale_fill_manual(values = c("#006341", "#C9C9C9", "#FFB612"))
+  
+  return(list(prob_plot = p1, contrib_plot = p2))
+}
+
+#' Sensitivity analysis
+sensitivity_analysis <- function(result) {
+  weights <- result$signals$Weight
+  names(weights) <- result$signals$Signal
+  log_odds <- result$signals$LogOdds
+  names(log_odds) <- result$signals$Signal
+  
+  scenarios <- list(
+    "Base model" = weights,
+    "Double home advantage" = replace(weights, "home_advantage", 5.0),
+    "Remove home advantage" = replace(weights, "home_advantage", 0.0),
+    "Boost recent form" = replace(weights, c("recent_3yr", "last3_form"), c(4.0, 3.0)),
+    "Boost WC history" = replace(weights, c("wc_experience", "avg_wc_score"), c(4.0, 3.0)),
+    "Equal weights" = setNames(rep(1, length(weights)), names(weights))
+  )
+  
+  sensitivity <- do.call(rbind, lapply(names(scenarios), function(sc_name) {
+    w <- scenarios[[sc_name]]
+    lo <- sum(w * log_odds) / sum(w)
+    p_w <- 1 / (1 + exp(-lo))
+    p3 <- calibrate_three_way(p_w)
+    data.frame(
+      Scenario = sc_name,
+      Team1_win = round(p3["win"] * 100, 1),
+      Draw = round(p3["draw"] * 100, 1),
+      Team2_win = round(p3["loss"] * 100, 1)
+    )
+  }))
+  
+  return(sensitivity)
+}
+
+# ================================================================
+# PART 6: MAIN EXECUTION
+# ================================================================
+
+#' Run complete prediction pipeline
+run_prediction <- function(team1, team2, data_dir = "~/Documents/wc_predictpr/Processed_data/") {
+  # Load data
+  cat("Loading data...\n")
+  data <- load_wc_data(data_dir)
+  
+  # Process fixtures - handle the v/s separator properly
+  data$team_fixtures <- data$team_fixtures %>%
+    separate(Match, into = c("first_team", "second_team"), sep = " v/s ", fill = "right")
+  
+  # Predict
+  cat("Running prediction...\n")
+  result <- predict_match(team1, team2, data)
+  
+  # Print results
+  print_prediction(result)
+  
+  # Sensitivity analysis
+  cat("\nSENSITIVITY ANALYSIS:\n")
+  sensitivity <- sensitivity_analysis(result)
+  print(sensitivity, row.names = FALSE)
+  
+  # Plots
+  plots <- plot_prediction(result)
+  print(plots$prob_plot)
+  print(plots$contrib_plot)
+  
+  return(result)
+}
+
+# ================================================================
+# EXAMPLE USAGE
+# ================================================================
+
+# Run prediction for Mexico vs South Africa
+result <- run_prediction("Panama", "England")
+
+# Access individual components
+result$probabilities          # Win/Draw/Loss probabilities
+result$signals                # All signals with scores
+result$match_info             # Match location and conditions
+
+
+fixture
+
+
+
+team_fixtures %>% 
+  filter(!is.na(second_team)) %>% 
+  dplyr::select(Date,first_team,second_team,Venue)
+
+
+
+
+# Load data once
+data <- load_wc_data("~/Documents/wc_predictpr/Processed_data/")
+
+# Process fixtures
+data$team_fixtures <- data$team_fixtures %>%
+  separate(Match,
+           into = c("first_team", "second_team"),
+           sep = " v/s ",
+           fill = "right")
+
+# Function to extract predicted result
+get_match_result <- function(team1, team2, data){
+  
+  res <- tryCatch(
+    predict_match(team1, team2, data, verbose = FALSE),
+    error = function(e) NULL
+  )
+  
+  if(is.null(res)){
+    return(NA)
+  }
+  
+  probs <- res$probabilities
+  
+  predicted <- probs$Outcome[which.max(probs$Probability)]
+  
+  if(grepl("Draw", predicted)){
+    return("Draw")
+  } else if(grepl(team1, predicted, ignore.case = TRUE)){
+    return(team1)
+  } else {
+    return(team2)
+  }
+}
+
+# Predict all fixtures
+predictions <- team_fixtures %>% 
+  filter(!is.na(second_team)) %>% 
+  dplyr::select(Date,first_team,second_team,Venue) %>% 
+  rowwise() %>%
+  mutate(
+    predicted_result =
+      get_match_result(first_team,
+                       second_team,
+                       data)
+  ) %>%
+  ungroup()
+
+# View results
+predictions %>%
+  dplyr::select(Date,
+         first_team,
+         second_team,
+         predicted_result) %>% 
+  View()
+
+
+
+
+
+unique(data$team_data$Country)
+unique(data$team_wc_history$Squad)
+unique(data$team_recent_form$league)
+unique(data$team_head_head$league)
+unique(data$team_head_head$opponent)
+unique(data$team_seasonal$Squad)
+unique(data$team_players$Country)
+unique(data$team_fixtures$first_team)
+unique(data$team_fixtures$second_team)
+unique(data$country_climate$country)
